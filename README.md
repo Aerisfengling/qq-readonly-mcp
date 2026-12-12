@@ -1,0 +1,74 @@
+# qq-readonly-mcp
+
+Local-first, **strictly read-only** Windows QQNT (`9.9.x`) runtime data reader, exporter, and stdio MCP server.
+
+## Design
+
+- **No DLL injection, no debugger attachment, no DB file copy**:
+  - Reads raw SQLCipher per-DB AES keys from the running `QQ.exe` process via `OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)` + `ReadProcessMemory` and HMAC-SHA1 verification, caching them locally under `~/.qq-readonly-mcp/all_keys.json`.
+  - Uses a zero-copy `apsw.VFS` (`QQNTReadonlyVFS`) that skips QQNT's 1024-byte custom header and decrypts only requested 4096-byte pages plus live `*-wal` frames in memory — enabling millisecond indexed queries even on multi-gigabyte `nt_msg.db` files.
+- **Strictly read-only**: never writes to QQ databases, never injects into `QQ.exe`, and provides zero message-sending capabilities.
+
+## Install
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .[dev]
+# or directly:
+.\.venv\Scripts\python.exe -m pip install apsw pycryptodome pytest
+```
+
+## MCP Server (`server/mcp_server.py`)
+
+Exposes read-only JSON-RPC 2.0 stdio tools (supporting both `Content-Length` and newline framing):
+
+- `qq_status` — unlock status, DB availability, and active session counts
+- `qq_list_sessions` — recent private DMs and group chats from `recent_contact_v3_table`
+- `qq_resolve_chat` — match remark, nickname, UIN, group name, or group code
+- `qq_get_messages` — read paginated messages for any chat or group (with `@mention` and reply target decoding)
+- `qq_get_context` — read surrounding messages before/after a `msg_id`
+- `qq_search_messages` — indexed lookup by person/UIN/group plus recent tail keyword search
+- `qq_get_group_members` — list members and group cards from `group_member3_fts`
+
+## CLI & Exporter (`server/cli.py`)
+
+```powershell
+.\.venv\Scripts\python.exe server/cli.py status
+.\.venv\Scripts\python.exe server/cli.py search --query "keyword" --limit 20
+.\.venv\Scripts\python.exe server/cli.py export --chat "<group_or_uin>" --format json --out chat.json
+```
+
+Supported export formats:
+- `json`: `qq-chat-exporter`-compatible `{ "chatInfo": ..., "messages": [...] }` schema
+- `jsonl`: one JSON message object per line
+- `txt`: readable plain-text transcript
+
+## MCP Client Configuration
+
+See [`mcp_config.json`](mcp_config.json) for a template client entry:
+
+```json
+{
+  "mcpServers": {
+    "qq-readonly": {
+      "command": "<path-to-repo>/.venv/Scripts/python.exe",
+      "args": ["<path-to-repo>/server/mcp_server.py"],
+      "env": {
+        "QQNT_DB_DIR": ""
+      }
+    }
+  }
+}
+```
+
+If `QQNT_DB_DIR` is omitted or empty, the server auto-discovers the active `<uin>/nt_qq/nt_db` directory via QQNT's `UserDataInfo.ini`.
+
+## Requirements & Limitations
+
+- Targets **Windows QQNT `9.9.x`** local SQLite/SQLCipher databases.
+- `QQ.exe` must be running at least once under the same user session so keys can be read via non-elevated `ReadProcessMemory` and cached into `~/.qq-readonly-mcp/all_keys.json`.
+- Keyword search scans native indexed tables (`recent_contact_v3_table`, `c2c_msg_table`, `group_msg_table_idx40027_40003`) rather than QQNT's FTS5 tables, because those FTS5 tables rely on QQNT's proprietary `pinyin_letter` tokenizer.
+
+## Disclaimer
+
+This project provides strictly local, read-only access for personal backup and retrieval of your own QQNT message history. It performs no DLL injection, writes nothing to QQ databases, and includes no message-sending capability.

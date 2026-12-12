@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "qq-readonly": {
+      "command": "<path-to-repo>/.venv/Scripts/python.exe",
+      "args": [
+        "<path-to-repo>/server/mcp_server.py"
+      ],
+      "env": {
+        "QQNT_DB_DIR": ""
+      }
+    }
+  }
+}
