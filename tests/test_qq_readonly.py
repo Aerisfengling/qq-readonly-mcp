@@ -482,3 +482,53 @@ def test_sender_index_reopen_on_corrupt_error(tmp_path: Path) -> None:
     assert res["total_rows"] == 2
     cands, has_more = idx.query_candidates(sender_uins={"3000003"})
     assert not has_more and cands == [("group", 9001)]
+
+
+def test_sender_index_salvages_around_persistent_corrupt_row(tmp_path: Path) -> None:
+    from sender_index import SenderIndex
+
+    class _FakeCorruptError(Exception):
+        pass
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple], fail: bool = False) -> None:
+            self._rows = rows
+            self._fail = fail
+
+        def fetchall(self) -> list[tuple]:
+            if self._fail:
+                raise _FakeCorruptError("database disk image is malformed")
+            return self._rows
+
+    all_rows = [
+        (9101, 1, 2, 0, "u_former_3", "3000003", 1714560000, b"FormerNick", b""),
+        (9102, 2, 2, 0, "u_former_3", "3000003", 1714560030, b"FormerNick", b""),
+        (9103, 3, 2, 0, "u_peer_2", "2000002", 1714560060, b"AliceNick", b""),
+    ]
+
+    class _SalvageMConn:
+        def execute(self, sql: str, params: tuple = ()) -> _FakeCursor:
+            if 'SELECT "40003" FROM group_msg_table' in sql:
+                return _FakeCursor([(1,), (2,), (3,)])
+            if "FROM group_msg_table" in sql:
+                if 'AND "40003">=? AND "40003"<=?' in sql:
+                    lo_s, hi_s = int(params[1]), int(params[2])
+                    if lo_s <= 2 <= hi_s:
+                        return _FakeCursor([], fail=True)
+                    return _FakeCursor([r for r in all_rows if lo_s <= r[1] <= hi_s])
+                return _FakeCursor([], fail=True)
+            return _FakeCursor([])
+
+    idx = SenderIndex(tmp_path / "salvage_index.sqlite")
+    res = idx.build_or_update(
+        _SalvageMConn(),
+        by_uid={},
+        by_uin={},
+        c2c_id_to_peer={},
+        group_codes=["9000001"],
+    )
+    assert res["ok"] is True
+    assert res["skipped_corrupt_rows"] == 1
+    assert res["total_rows"] == 2
+    cands_all, _ = idx.query_candidates(group_ids={"9000001"}, order="asc")
+    assert cands_all == [("group", 9101), ("group", 9103)]

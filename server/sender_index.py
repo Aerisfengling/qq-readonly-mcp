@@ -326,6 +326,114 @@ class SenderIndex:
         assert last_exc is not None
         raise last_exc
 
+    @staticmethod
+    def _salvage_group_chunk(
+        mconn: Any,
+        key_param: int | str,
+        cursor_seq: int,
+        reopen_mconn: Callable[[], Any] | None,
+    ) -> tuple[list[tuple[Any, ...]], int, int, int, Any]:
+        """Bisect a 50k group chunk via covering idx40027_40003 to skip only corrupt leaf pages."""
+        if cursor_seq >= 0:
+            idx_sql = 'SELECT "40003" FROM group_msg_table WHERE "40027"=? AND "40003">=? ORDER BY "40003" ASC LIMIT ?'
+            idx_params: tuple[Any, ...] = (key_param, cursor_seq, _CHUNK_ROWS)
+        else:
+            idx_sql = 'SELECT "40003" FROM group_msg_table WHERE "40027"=? ORDER BY "40003" ASC LIMIT ?'
+            idx_params = (key_param, _CHUNK_ROWS)
+
+        try:
+            raw_seqs, mconn = SenderIndex._fetch_with_retry(mconn, idx_sql, idx_params, reopen_mconn)
+        except Exception as exc:
+            if _is_corrupt_err(exc):
+                return [], cursor_seq, 0, 1, mconn
+            raise
+
+        raw_count = len(raw_seqs)
+        uniq_seqs = sorted({int(r[0]) for r in raw_seqs if r[0] is not None})
+        if not uniq_seqs:
+            return [], cursor_seq, raw_count, 0, mconn
+
+        sub_sql = (
+            'SELECT "40001", "40003", "40011", "40013", "40020", "40033", "40050", '
+            'CAST("40090" AS BLOB), CAST("40093" AS BLOB) '
+            'FROM group_msg_table WHERE "40027"=? AND "40003">=? AND "40003"<=? ORDER BY "40003" ASC'
+        )
+        salvaged: list[tuple[Any, ...]] = []
+        skipped = 0
+        stack: list[tuple[int, int]] = [(0, len(uniq_seqs) - 1)]
+        while stack:
+            lo_i, hi_i = stack.pop()
+            lo_seq = uniq_seqs[lo_i]
+            hi_seq = uniq_seqs[hi_i]
+            try:
+                sub_rows = mconn.execute(sub_sql, (key_param, lo_seq, hi_seq)).fetchall()
+                salvaged.extend(sub_rows)
+            except Exception as exc:
+                if not _is_corrupt_err(exc):
+                    raise
+                if lo_i == hi_i:
+                    skipped += 1
+                else:
+                    mid = (lo_i + hi_i) // 2
+                    stack.append((mid + 1, hi_i))
+                    stack.append((lo_i, mid))
+        return salvaged, uniq_seqs[-1], raw_count, skipped, mconn
+
+    @staticmethod
+    def _salvage_c2c_chunk(
+        mconn: Any,
+        c2c_key: int | None,
+        cursor_ts: int,
+        reopen_mconn: Callable[[], Any] | None,
+    ) -> tuple[list[tuple[Any, ...]], int, int, int, Any]:
+        """Bisect a 50k C2C chunk via covering idx40027_40050 to skip only corrupt leaf pages."""
+        if c2c_key is None:
+            return [], cursor_ts, 0, 1, mconn
+        if cursor_ts >= 0:
+            idx_sql = 'SELECT "40050" FROM c2c_msg_table WHERE "40027"=? AND "40050">=? ORDER BY "40050" ASC LIMIT ?'
+            idx_params: tuple[Any, ...] = (c2c_key, cursor_ts, _CHUNK_ROWS)
+        else:
+            idx_sql = 'SELECT "40050" FROM c2c_msg_table WHERE "40027"=? ORDER BY "40050" ASC LIMIT ?'
+            idx_params = (c2c_key, _CHUNK_ROWS)
+
+        try:
+            raw_ts, mconn = SenderIndex._fetch_with_retry(mconn, idx_sql, idx_params, reopen_mconn)
+        except Exception as exc:
+            if _is_corrupt_err(exc):
+                return [], cursor_ts, 0, 1, mconn
+            raise
+
+        raw_count = len(raw_ts)
+        uniq_ts = sorted({int(r[0]) for r in raw_ts if r[0] is not None})
+        if not uniq_ts:
+            return [], cursor_ts, raw_count, 0, mconn
+
+        sub_sql = (
+            'SELECT "40001", "40003", "40011", "40013", "40020", "40021", "40030", "40033", "40050", '
+            'CAST("40090" AS BLOB) '
+            'FROM c2c_msg_table WHERE "40027"=? AND "40050">=? AND "40050"<=? ORDER BY "40050" ASC'
+        )
+        salvaged: list[tuple[Any, ...]] = []
+        skipped = 0
+        stack: list[tuple[int, int]] = [(0, len(uniq_ts) - 1)]
+        while stack:
+            lo_i, hi_i = stack.pop()
+            lo_t = uniq_ts[lo_i]
+            hi_t = uniq_ts[hi_i]
+            try:
+                sub_rows = mconn.execute(sub_sql, (c2c_key, lo_t, hi_t)).fetchall()
+                salvaged.extend(sub_rows)
+            except Exception as exc:
+                if not _is_corrupt_err(exc):
+                    raise
+                if lo_i == hi_i:
+                    skipped += 1
+                else:
+                    mid = (lo_i + hi_i) // 2
+                    stack.append((mid + 1, hi_i))
+                    stack.append((lo_i, mid))
+        return salvaged, uniq_ts[-1], raw_count, skipped, mconn
+
     def _index_one_group(
         self,
         conn: sqlite3.Connection,
@@ -338,7 +446,7 @@ class SenderIndex:
         sender_cache: dict[tuple[str, str], int],
         seen_aliases: set[tuple[int, str, str]],
         reopen_mconn: Callable[[], Any] | None = None,
-    ) -> tuple[int, Any]:
+    ) -> tuple[int, int, Any]:
         wm = conn.execute(
             "SELECT last_seq, last_ts, row_count FROM chat_watermarks WHERE chat_type=1 AND chat_key=?",
             (gcode,),
@@ -348,6 +456,7 @@ class SenderIndex:
         max_ts = int(wm[1]) if wm else -1
         total_cnt = int(wm[2]) if wm else 0
         total_added = 0
+        skipped_corrupt = 0
         key_param = _int_or_str(gcode)
         chat_ref = self._get_chat_ref(conn, chat_cache, 1, gcode)
 
@@ -367,11 +476,27 @@ class SenderIndex:
                 )
                 params = (key_param, _CHUNK_ROWS)
 
-            rows, mconn = self._fetch_with_retry(mconn, sql, params, reopen_mconn)
-            if not rows:
+            salvaged_chunk = False
+            salvage_max_seq = cursor_seq
+            raw_count = 0
+            try:
+                rows, mconn = self._fetch_with_retry(mconn, sql, params, reopen_mconn)
+                raw_count = len(rows)
+            except Exception as exc:
+                if not _is_corrupt_err(exc):
+                    raise
+                rows, salvage_max_seq, raw_count, s_skipped, mconn = self._salvage_group_chunk(
+                    mconn, key_param, cursor_seq, reopen_mconn
+                )
+                skipped_corrupt += s_skipped
+                if salvage_max_seq > max_seq:
+                    max_seq = salvage_max_seq
+                salvaged_chunk = True
+
+            if not rows and not salvaged_chunk:
                 break
 
-            chunk_max_seq = cursor_seq
+            chunk_max_seq = salvage_max_seq if salvaged_chunk else cursor_seq
             msg_batch: list[tuple[int, int, int, int]] = []
             alias_batch: list[tuple[int, str, str, str]] = []
 
@@ -420,11 +545,11 @@ class SenderIndex:
             )
             conn.commit()
 
-            if len(rows) < _CHUNK_ROWS:
+            if raw_count < _CHUNK_ROWS:
                 break
             cursor_seq = chunk_max_seq if chunk_max_seq > cursor_seq else (chunk_max_seq + 1)
 
-        return total_added, mconn
+        return total_added, skipped_corrupt, mconn
 
     def _index_c2c_partition(
         self,
@@ -439,7 +564,7 @@ class SenderIndex:
         sender_cache: dict[tuple[str, str], int],
         seen_aliases: set[tuple[int, str, str]],
         reopen_mconn: Callable[[], Any] | None = None,
-    ) -> tuple[int, Any]:
+    ) -> tuple[int, int, Any]:
         wm_key = str(c2c_key) if c2c_key is not None else "__all__"
         wm = conn.execute(
             "SELECT last_seq, last_ts, row_count FROM chat_watermarks WHERE chat_type=0 AND chat_key=?",
@@ -450,6 +575,7 @@ class SenderIndex:
         max_seq = int(wm[0]) if wm else -1
         total_cnt = int(wm[2]) if wm else 0
         total_added = 0
+        skipped_corrupt = 0
 
         while True:
             if c2c_key is not None:
@@ -483,11 +609,27 @@ class SenderIndex:
                     )
                     params = (_CHUNK_ROWS,)
 
-            rows, mconn = self._fetch_with_retry(mconn, sql, params, reopen_mconn)
-            if not rows:
+            salvaged_chunk = False
+            salvage_max_ts = cursor_ts
+            raw_count = 0
+            try:
+                rows, mconn = self._fetch_with_retry(mconn, sql, params, reopen_mconn)
+                raw_count = len(rows)
+            except Exception as exc:
+                if not _is_corrupt_err(exc):
+                    raise
+                rows, salvage_max_ts, raw_count, s_skipped, mconn = self._salvage_c2c_chunk(
+                    mconn, c2c_key, cursor_ts, reopen_mconn
+                )
+                skipped_corrupt += s_skipped
+                if salvage_max_ts > max_ts:
+                    max_ts = salvage_max_ts
+                salvaged_chunk = True
+
+            if not rows and not salvaged_chunk:
                 break
 
-            chunk_max_ts = cursor_ts
+            chunk_max_ts = salvage_max_ts if salvaged_chunk else cursor_ts
             msg_batch: list[tuple[int, int, int, int]] = []
             alias_batch: list[tuple[int, str, str, str]] = []
 
@@ -551,11 +693,11 @@ class SenderIndex:
             )
             conn.commit()
 
-            if len(rows) < _CHUNK_ROWS:
+            if raw_count < _CHUNK_ROWS:
                 break
             cursor_ts = chunk_max_ts if chunk_max_ts > cursor_ts else (chunk_max_ts + 1)
 
-        return total_added, mconn
+        return total_added, skipped_corrupt, mconn
 
     def build_or_update(
         self,
@@ -607,10 +749,11 @@ class SenderIndex:
 
             chat_cache, sender_cache, seen_aliases = self._load_caches(conn)
             added_group_rows = 0
+            skipped_corrupt_rows = 0
             total_groups = len(group_codes)
             try:
                 for idx, gcode in enumerate(group_codes, start=1):
-                    added, mconn = self._index_one_group(
+                    added, g_skipped, mconn = self._index_one_group(
                         conn,
                         mconn,
                         gcode,
@@ -622,15 +765,17 @@ class SenderIndex:
                         reopen_mconn=reopen_mconn,
                     )
                     added_group_rows += added
+                    skipped_corrupt_rows += g_skipped
                     if progress_cb and (idx == 1 or idx % 25 == 0 or idx == total_groups):
-                        progress_cb(f"groups {idx}/{total_groups} (+{added_group_rows} rows)")
+                        skip_note = f", skipped={skipped_corrupt_rows}" if skipped_corrupt_rows else ""
+                        progress_cb(f"groups {idx}/{total_groups} (+{added_group_rows} rows{skip_note})")
 
                 added_c2c_rows = 0
                 if c2c_id_to_peer:
                     c2c_keys = sorted(c2c_id_to_peer.keys())
                     total_c2c = len(c2c_keys)
                     for sid in c2c_keys:
-                        added, mconn = self._index_c2c_partition(
+                        added, c_skipped, mconn = self._index_c2c_partition(
                             conn,
                             mconn,
                             sid,
@@ -643,10 +788,11 @@ class SenderIndex:
                             reopen_mconn=reopen_mconn,
                         )
                         added_c2c_rows += added
+                        skipped_corrupt_rows += c_skipped
                     if progress_cb:
                         progress_cb(f"c2c sessions {total_c2c}/{total_c2c} (+{added_c2c_rows} rows)")
                 else:
-                    added, mconn = self._index_c2c_partition(
+                    added, c_skipped, mconn = self._index_c2c_partition(
                         conn,
                         mconn,
                         None,
@@ -659,6 +805,7 @@ class SenderIndex:
                         reopen_mconn=reopen_mconn,
                     )
                     added_c2c_rows += added
+                    skipped_corrupt_rows += c_skipped
                     if progress_cb:
                         progress_cb(f"c2c full partition (+{added_c2c_rows} rows)")
 
@@ -682,6 +829,7 @@ class SenderIndex:
                 ("total_rows", str(total_rows)),
                 ("group_count", str(total_groups)),
                 ("c2c_count", str(len(c2c_id_to_peer))),
+                ("skipped_corrupt_rows", str(skipped_corrupt_rows)),
             ):
                 conn.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?, ?)", (k, v))
             conn.commit()
@@ -693,6 +841,7 @@ class SenderIndex:
                 "groups_scanned": total_groups,
                 "c2c_sessions_scanned": len(c2c_id_to_peer),
                 "added_rows": added_group_rows + added_c2c_rows,
+                "skipped_corrupt_rows": skipped_corrupt_rows,
                 "total_rows": total_rows,
                 "alias_count": alias_cnt,
                 "elapsed_ms": elapsed_ms,
@@ -731,7 +880,7 @@ class SenderIndex:
                 if k == 2:
                     gcode = _b2s(col_21) or _b2s(col_27)
                     if gcode:
-                        inc, mconn = self._index_one_group(
+                        inc, _sk, mconn = self._index_one_group(
                             conn,
                             mconn,
                             gcode,
@@ -746,7 +895,7 @@ class SenderIndex:
                     puid = _b2s(col_21)
                     sid = uid_to_c2c_id.get(puid)
                     if sid is not None:
-                        inc, mconn = self._index_c2c_partition(
+                        inc, _sk, mconn = self._index_c2c_partition(
                             conn,
                             mconn,
                             sid,
@@ -760,7 +909,7 @@ class SenderIndex:
                         added += inc
                     elif not c2c_id_to_peer and not did_full_c2c:
                         did_full_c2c = True
-                        inc, mconn = self._index_c2c_partition(
+                        inc, _sk, mconn = self._index_c2c_partition(
                             conn,
                             mconn,
                             None,
