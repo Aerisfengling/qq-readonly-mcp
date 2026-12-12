@@ -28,6 +28,7 @@ Exposes read-only JSON-RPC 2.0 stdio tools (supporting both `Content-Length` and
 - `qq_get_messages` — read paginated messages for any chat or group (with `@mention` and reply target decoding)
 - `qq_get_context` — read surrounding messages before/after a `msg_id`
 - `qq_search_messages` — indexed lookup by person/UIN/group plus recent tail keyword search
+- `qq_query_messages` — multi-dimensional query (`chats × senders × time_ranges`) supporting multiple groups/DMs, former group members, left groups, and multiple dates/intervals
 - `qq_get_group_members` — list members and group cards from `group_member3_fts`
 
 ## CLI & Exporter (`server/cli.py`)
@@ -35,8 +36,15 @@ Exposes read-only JSON-RPC 2.0 stdio tools (supporting both `Content-Length` and
 ```powershell
 .\.venv\Scripts\python.exe server/cli.py status
 .\.venv\Scripts\python.exe server/cli.py search --query "keyword" --limit 20
+.\.venv\Scripts\python.exe server/cli.py query --chat 123456 --sender 10001 --time "2025-05-01..2025-05-03"
+.\.venv\Scripts\python.exe server/cli.py build-index
 .\.venv\Scripts\python.exe server/cli.py export --chat "<group_or_uin>" --format json --out chat.json
 ```
+
+Optional sidecar metadata index (`~/.qq-readonly-mcp/sender_index.sqlite`):
+- Built on demand via `cli.py build-index` (strictly read-only against QQ databases).
+- Stores **zero message text** — only `(chat_type, chat_id, msg_id, ts, sender_uin, sender_uid)` and observed nickname/group-card snapshots.
+- When present, `qq_query_messages` / `cli.py query` resolves arbitrary historical person-only or former-member queries in milliseconds (and incrementally catches up recent active chats automatically); without it, queries fall back to native SQLite indexes (`idx40027_40058` / `idx40027_40050`).
 
 Supported export formats:
 - `json`: `qq-chat-exporter`-compatible `{ "chatInfo": ..., "messages": [...] }` schema

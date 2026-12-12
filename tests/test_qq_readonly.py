@@ -9,6 +9,7 @@ import os
 import sqlite3
 import struct
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from Crypto.Cipher import AES
@@ -27,7 +28,7 @@ from crypto_vfs import (  # noqa: E402
 )
 from mcp_server import QQMCPServer  # noqa: E402
 from proto_40800 import decode_40800  # noqa: E402
-from qq_store import QQReadonlyStore  # noqa: E402
+from qq_store import QQReadonlyStore, parse_time_ranges  # noqa: E402
 
 
 def _encode_varint(v: int) -> bytes:
@@ -125,6 +126,11 @@ def _open_reserved_sqlite(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(db_path)
 
 
+def _day_bucket(ts: int) -> int:
+    dt = datetime.fromtimestamp(ts)
+    return int(dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
 def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
     nt_db = tmp_path / "1000001" / "nt_qq" / "nt_db"
     nt_db.mkdir(parents=True)
@@ -135,7 +141,7 @@ def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
     salt = bytes(range(100, 116))
     keys_meta: dict[str, dict[str, str]] = {}
 
-    # 1. profile_info.db
+    # 1. profile_info.db (note: 3000003 is intentionally absent to simulate a former/unlisted member)
     p_plain = tmp_path / "p_plain.db"
     pc = _open_reserved_sqlite(p_plain)
     pc.execute('CREATE TABLE profile_info_v6("1000" TEXT PRIMARY KEY, "1002" TEXT, "20002" BLOB, "20009" BLOB)')
@@ -146,7 +152,7 @@ def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
     _encrypt_sqlite_to_qqnt(p_plain, nt_db / "profile_info.db", enc_key, salt)
     keys_meta["profile_info.db"] = {"enc_key": enc_key.hex(), "salt": salt.hex()}
 
-    # 2. group_info.db
+    # 2. group_info.db (note: 9000002 and member 3000003 are intentionally absent)
     g_plain = tmp_path / "g_plain.db"
     gc = _open_reserved_sqlite(g_plain)
     gc.execute('CREATE TABLE group_list("60001" TEXT PRIMARY KEY, "60007" BLOB)')
@@ -158,26 +164,75 @@ def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
     _encrypt_sqlite_to_qqnt(g_plain, nt_db / "group_info.db", enc_key, salt)
     keys_meta["group_info.db"] = {"enc_key": enc_key.hex(), "salt": salt.hex()}
 
-    # 3. nt_msg.db + WAL frame test
+    # 3. nt_msg.db with 40058 day-bucket index, c2c 40050 index, nt_uid_mapping_table, historical + left group rows
+    ts_old_1 = int(datetime(2024, 5, 1, 12, 0, 0).timestamp())
+    ts_old_2 = int(datetime(2024, 5, 1, 12, 5, 0).timestamp())
+    ts_left = int(datetime(2024, 5, 2, 15, 30, 0).timestamp())
+    ts_dm = int(datetime(2026, 12, 11, 21, 0, 0).timestamp())
+    ts_grp = int(datetime(2026, 12, 11, 22, 0, 0).timestamp())
+
     m_plain = tmp_path / "m_plain.db"
     mc = _open_reserved_sqlite(m_plain)
     col_defs = (
         '"40001" INTEGER PRIMARY KEY, "40011" INTEGER, "40013" INTEGER, '
-        '"40020" TEXT, "40021" TEXT, "40027" TEXT, "40030" TEXT, "40033" TEXT, '
-        '"40050" INTEGER, "40003" INTEGER, "40090" BLOB, "40093" BLOB, "40800" BLOB'
+        '"40020" TEXT, "40021" TEXT, "40027" INTEGER, "40030" INTEGER, "40033" INTEGER, '
+        '"40050" INTEGER, "40058" INTEGER, "40003" INTEGER, "40090" BLOB, "40093" BLOB, "40800" BLOB'
     )
     mc.execute(f"CREATE TABLE c2c_msg_table({col_defs})")
+    mc.execute('CREATE INDEX c2c_msg_table_idx40027_40050 ON c2c_msg_table("40027", "40050")')
     mc.execute(f"CREATE TABLE group_msg_table({col_defs})")
     mc.execute('CREATE INDEX group_msg_table_idx40027_40003 ON group_msg_table("40027", "40003")')
+    mc.execute('CREATE INDEX group_msg_table_idx40027_40058 ON group_msg_table("40027", "40058")')
+    mc.execute('CREATE TABLE nt_uid_mapping_table("48901" INTEGER PRIMARY KEY, "48902" TEXT, "48912" TEXT, "1002" INTEGER)')
+    mc.execute('INSERT INTO nt_uid_mapping_table VALUES (1, "u_peer_synth_2", "", 2000002)')
     mc.execute('CREATE TABLE recent_contact_v3_table("40010" INTEGER, "40021" TEXT, "40027" TEXT, "40030" TEXT, "40050" INTEGER)')
-    mc.execute('INSERT INTO recent_contact_v3_table VALUES (1, "u_peer_synth_2", "1", "2000002", 1797000100)')
-    mc.execute('INSERT INTO recent_contact_v3_table VALUES (2, "9000001", "1", "", 1797000200)')
+    mc.execute('INSERT INTO recent_contact_v3_table VALUES (1, "u_peer_synth_2", "1", "2000002", ?)', (ts_dm,))
+    mc.execute('INSERT INTO recent_contact_v3_table VALUES (2, "9000001", "1", "", ?)', (ts_grp,))
 
     b_dm = _make_40800_text_mention_reply("hello private dm")
     mc.execute(
-        "INSERT INTO c2c_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (101, 2, 0, "u_peer_synth_2", "u_peer_synth_2", "9", "2000002", "2000002", 1797000100, 101, b"AliceRemark", b"", b_dm),
+        "INSERT INTO c2c_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (101, 2, 0, "u_peer_synth_2", "u_peer_synth_2", 1, 2000002, 2000002, ts_dm, _day_bucket(ts_dm), 101, b"AliceRemark", b"", b_dm),
     )
+
+    # Historical 2024 messages in active group 9000001 (former member 3000003 + Alice)
+    mc.execute(
+        "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (195, 2, 0, "u_former_3", "9000001", 9000001, 0, 3000003, ts_old_1, _day_bucket(ts_old_1), 1, b"FormerNick", b"OldDragonCard", _make_40800_text_mention_reply("former secret 2024")),
+    )
+    mc.execute(
+        "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (196, 2, 0, "u_peer_synth_2", "9000001", 9000001, 0, 2000002, ts_old_2, _day_bucket(ts_old_2), 2, b"AliceNick", b"AliceGroupCard", _make_40800_text_mention_reply("anchor context after")),
+    )
+
+    # Historical 2024 message in LEFT group 9000002
+    mc.execute(
+        "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (301, 2, 0, "u_former_3", "9000002", 9000002, 0, 3000003, ts_left, _day_bucket(ts_left), 1, b"FormerNick", b"", _make_40800_text_mention_reply("archive left group msg")),
+    )
+
+    # Newer messages in 9000001 (ensuring limit=2 on 2024-05-01 proves idx40027_40058 jump)
+    for idx_n in range(4):
+        mc.execute(
+            "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                210 + idx_n,
+                2,
+                0,
+                "u_peer_synth_2",
+                "9000001",
+                9000001,
+                0,
+                2000002,
+                ts_grp - 60 + idx_n,
+                _day_bucket(ts_grp),
+                10 + idx_n,
+                b"AliceNick",
+                b"AliceGroupCard",
+                _make_40800_text_mention_reply(f"recent noise {idx_n}"),
+            ),
+        )
+
     b_grp = _make_40800_text_mention_reply(
         "build passes",
         at_uin=1000001,
@@ -186,8 +241,8 @@ def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
         reply_name="SelfUser",
     )
     mc.execute(
-        "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (201, 2, 0, "u_peer_synth_2", "9000001", "9000001", "", "2000002", 1797000200, 1, b"AliceNick", b"AliceGroupCard", b_grp),
+        "INSERT INTO group_msg_table VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (201, 2, 0, "u_peer_synth_2", "9000001", 9000001, 0, 2000002, ts_grp, _day_bucket(ts_grp), 20, b"AliceNick", b"AliceGroupCard", b_grp),
     )
     mc.commit()
     mc.close()
@@ -207,13 +262,20 @@ def _create_synthetic_qqnt_env(tmp_path: Path) -> tuple[Path, Path]:
 def test_decode_40800_and_synthetic_vfs_store_exporter_mcp(tmp_path: Path) -> None:
     nt_db, state_dir = _create_synthetic_qqnt_env(tmp_path)
 
-    # 1. Store queries (status, sessions, resolve, messages, context, search, group members, dump)
+    # 0. Multi-granularity time_ranges parser
+    spans = parse_time_ranges(
+        ["2024-05-01", "2024-05-02 15", {"at": "2026-12-11 22:00", "window_minutes": 10}, "2024-05-01 11:00..2024-05-01 13:00"]
+    )
+    assert len(spans) == 3
+
+    # 1. Store queries (status, sessions, resolve, messages, historical jump, context, search, group members, dump)
     store = QQReadonlyStore(data_dir=state_dir, db_dir=str(nt_db))
     st = store.status()
     assert st["ok"] is True
     assert st["read_only"] is True
     assert st["c2c_sessions"] == 1
     assert st["group_sessions"] == 1
+    assert st["sender_index"]["exists"] is False
 
     sessions = store.list_sessions(limit=10)
     assert sessions["count"] == 2
@@ -223,15 +285,20 @@ def test_decode_40800_and_synthetic_vfs_store_exporter_mcp(tmp_path: Path) -> No
 
     grp_msgs = store.get_messages("TestDevGroup", limit=10)
     assert grp_msgs["is_group"] is True
-    assert grp_msgs["returned"] == 1
-    msg = grp_msgs["messages"][0]
+    assert grp_msgs["returned"] == 7
+    msg = grp_msgs["messages"][-1]
     assert msg["sender_name"] == "AliceGroupCard"
     assert msg["mentions"][0]["uin"] == "1000001"
     assert msg["reply_sender_uin"] == "1000001"
     assert "build passes" in msg["text"]
 
-    ctx = store.get_context("TestDevGroup", msg["msg_id"], before=2, after=2)
-    assert len(ctx["messages"]) == 1
+    # Historical jump with small limit=2 must still locate 2024-05-01 via idx40027_40058
+    hist_msgs = store.get_messages("TestDevGroup", limit=2, start_time="2024-05-01", end_time="2024-05-01")
+    assert [m["msg_id"] for m in hist_msgs["messages"]] == ["195", "196"]
+
+    # Historical context on 2024 anchor
+    old_ctx = store.get_context("TestDevGroup", "195", before=1, after=1)
+    assert [m["msg_id"] for m in old_ctx["messages"]] == ["195", "196"]
 
     members = store.get_group_members("9000001")
     assert members["member_count"] == 1
@@ -240,42 +307,101 @@ def test_decode_40800_and_synthetic_vfs_store_exporter_mcp(tmp_path: Path) -> No
     searched = store.search_messages(uin="2000002", limit=10)
     assert searched["ok"] is True and searched["count"] >= 2
 
-    dumped = store.dump_incremental(since_sec=1797000000, max_messages=50)
-    assert dumped["ok"] is True and len(dumped["messages"]) == 2
+    dumped = store.dump_incremental(since_sec=int(datetime(2026, 12, 11, 0, 0).timestamp()), max_messages=50)
+    assert dumped["ok"] is True and len(dumped["messages"]) == 6
 
-    # 2. Export JSON (qq-chat-exporter schema), JSONL, TXT
+    # 2. Native multi-dimensional query (without sidecar index yet):
+    # 2A. Multi-chat (active + left group) x former member UIN x multiple time ranges
+    q_native = store.query_messages(
+        chats=["9000001", "9000002"],
+        senders=["3000003"],
+        time_ranges=["2024-05-01", "2024-05-02"],
+    )
+    assert q_native["strategy"] == "native_indexed"
+    assert q_native["index_available"] is False
+    assert {m["msg_id"] for m in q_native["messages"]} == {"195", "301"}
+
+    # 2B. Former member matched by historical group card snapshot without profile/member entry
+    q_card = store.query_messages(chats=["9000001"], senders=["OldDragonCard"])
+    assert [m["msg_id"] for m in q_card["messages"]] == ["195"]
+
+    # 2C. Unspecified chat + time range finds left group message
+    q_time_only = store.query_messages(time_ranges=["2024-05-02 15:00..2024-05-02 16:00"])
+    assert [m["msg_id"] for m in q_time_only["messages"]] == ["301"]
+
+    # 3. Optional Sidecar Index: build, verify zero message body stored, person-only & alias lookup
+    idx_res = store.build_sender_index()
+    assert idx_res["ok"] is True
+    assert idx_res["total_rows"] >= 8
+    idx_file = state_dir / "sender_index.sqlite"
+    idx_bytes = idx_file.read_bytes()
+    assert b"former secret 2024" not in idx_bytes
+    assert b"build passes" not in idx_bytes
+    assert b"archive left group msg" not in idx_bytes
+
+    assert store.status()["sender_index"]["ready"] is True
+
+    # Person-only query (no chat, no time) resolves former member across BOTH active and left groups via sidecar_index
+    q_sidecar_uin = store.query_messages(senders=["3000003"])
+    assert q_sidecar_uin["strategy"] == "sidecar_index"
+    assert {m["msg_id"] for m in q_sidecar_uin["messages"]} == {"195", "301"}
+
+    # Former member queried only by old group card resolves to uin 3000003 across all chats (and scoped to 9000001)
+    q_sidecar_alias = store.query_messages(senders=["OldDragonCard"])
+    assert q_sidecar_alias["strategy"] == "sidecar_index"
+    assert {m["msg_id"] for m in q_sidecar_alias["messages"]} == {"195", "301"}
+    q_sidecar_alias_scoped = store.query_messages(chats=["9000001"], senders=["OldDragonCard"])
+    assert [m["msg_id"] for m in q_sidecar_alias_scoped["messages"]] == ["195"]
+
+    # Multi-chat x multi-sender x multi-time-range via sidecar_index
+    q_combo = store.query_messages(
+        chats=["9000001", "2000002"],
+        senders=["2000002", "3000003"],
+        time_ranges=[{"start": "2024-05-01 11:55", "end": "2024-05-01 12:10"}, {"at": "2026-12-11 21:00", "window_minutes": 10}],
+        order="asc",
+    )
+    assert q_combo["strategy"] == "sidecar_index"
+    assert [m["msg_id"] for m in q_combo["messages"]] == ["195", "196", "101"]
+
+    # Incremental update idempotency (second build adds 0 duplicate rows)
+    idx_res_2 = store.build_sender_index()
+    assert idx_res_2["added_rows"] == 0
+    assert idx_res_2["total_rows"] == idx_res["total_rows"]
+
+    # 4. Export JSON (qq-chat-exporter schema), JSONL, TXT (active + left group)
     out_json = tmp_path / "export.json"
     exp = store.export_chat("9000001", fmt="json", out_path=str(out_json))
-    assert exp["exported_count"] == 1
+    assert exp["exported_count"] == 7
     parsed_exp = json.loads(out_json.read_text(encoding="utf-8"))
     assert parsed_exp["chatInfo"]["type"] == "group"
     assert parsed_exp["chatInfo"]["name"] == "TestDevGroup"
-    assert parsed_exp["messages"][0]["sender"]["uin"] == "2000002"
-    assert any(el["type"] == "at" for el in parsed_exp["messages"][0]["content"]["elements"])
+    assert parsed_exp["messages"][-1]["sender"]["uin"] == "2000002"
+    assert any(el["type"] == "at" for el in parsed_exp["messages"][-1]["content"]["elements"])
 
     out_jsonl = tmp_path / "export.jsonl"
     exp_jsonl = store.export_chat("9000001", fmt="jsonl", out_path=str(out_jsonl))
-    assert exp_jsonl["exported_count"] == 1
+    assert exp_jsonl["exported_count"] == 7
     jsonl_lines = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(jsonl_lines) == 1
-    assert jsonl_lines[0]["sender_uin"] == "2000002"
-    assert "build passes" in jsonl_lines[0]["text"]
+    assert len(jsonl_lines) == 7
+    assert jsonl_lines[-1]["sender_uin"] == "2000002"
+    assert "build passes" in jsonl_lines[-1]["text"]
 
     out_txt = tmp_path / "export.txt"
     exp_txt = store.export_chat("9000001", fmt="txt", out_path=str(out_txt))
-    assert exp_txt["exported_count"] == 1
+    assert exp_txt["exported_count"] == 7
     txt_body = out_txt.read_text(encoding="utf-8")
     assert "AliceGroupCard" in txt_body
     assert "build passes" in txt_body
 
-    # 3. MCP JSON-RPC 2.0 protocol & readOnlyHint annotations
+    # 5. MCP JSON-RPC 2.0 protocol & readOnlyHint annotations (now 8 tools including qq_query_messages)
     mcp = QQMCPServer(data_dir=state_dir, db_dir=str(nt_db))
     init_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     assert init_resp and init_resp["result"]["serverInfo"]["name"] == "qq-readonly"
     tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tools = tools_resp["result"]["tools"]
-    assert len(tools) == 7
+    assert len(tools) == 8
     assert all(t["annotations"]["readOnlyHint"] is True for t in tools)
+
     call_resp = mcp.handle_request(
         {
             "jsonrpc": "2.0",
@@ -287,3 +413,18 @@ def test_decode_40800_and_synthetic_vfs_store_exporter_mcp(tmp_path: Path) -> No
     body = json.loads(call_resp["result"]["content"][0]["text"])
     assert "UNTRUSTED_QQ_DATA" in body["_notice"]
     assert body["data"]["messages"][0]["text"] == "hello private dm"
+
+    q_mcp_resp = mcp.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "qq_query_messages",
+                "arguments": {"senders": ["3000003"], "time_ranges": ["2024-05-02"]},
+            },
+        }
+    )
+    q_body = json.loads(q_mcp_resp["result"]["content"][0]["text"])
+    assert "UNTRUSTED_QQ_DATA" in q_body["_notice"]
+    assert [m["msg_id"] for m in q_body["data"]["messages"]] == ["301"]

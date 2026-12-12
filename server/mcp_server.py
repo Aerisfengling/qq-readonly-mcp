@@ -131,6 +131,62 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "qq_query_messages",
+            "title": "Query QQ Messages (Chat x Sender x Time)",
+            "description": (
+                "Flexible read-only query across any combination of chats (multi-group/DM, including left groups), "
+                "senders (QQ UIN, UID, nickname, remark, or former group card), and time ranges (multiple dates/ranges/points). "
+                "Uses ~/.qq-readonly-mcp/sender_index.sqlite when built, or native SQLite indexes otherwise."
+            ),
+            "annotations": ro_annotations,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "chats": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of group codes/names or contact UINs/remarks/nicknames.",
+                    },
+                    "senders": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of sender QQ UINs, UIDs, nicknames, remarks, or historical group cards.",
+                    },
+                    "time_ranges": {
+                        "type": "array",
+                        "description": "Optional list of date/time strings ('YYYY-MM-DD', 'YYYY-MM-DD HH:MM', 'start..end', '7d') or {start, end} / {at, window_minutes} objects.",
+                        "items": {
+                            "oneOf": [
+                                {"type": "string"},
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "start": {"type": "string"},
+                                        "end": {"type": "string"},
+                                        "at": {"type": "string"},
+                                        "window_minutes": {"type": "number", "minimum": 0},
+                                    },
+                                    "additionalProperties": False,
+                                },
+                            ]
+                        },
+                    },
+                    "period": {"type": "string", "description": "Optional single shorthand window (today, yesterday, 3d, YYYY-MM-DD)."},
+                    "start_time": {"type": "string"},
+                    "end_time": {"type": "string"},
+                    "query": {"type": "string", "description": "Optional substring filter on decoded message text."},
+                    "chat_scope": {"type": "string", "enum": ["all", "group", "private"], "default": "all"},
+                    "include_mentions_replies": {"type": "boolean", "default": False},
+                    "include_left_groups": {"type": "boolean", "default": False},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 50},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                    "order": {"type": "string", "enum": ["desc", "asc"], "default": "desc"},
+                    "scan_budget": {"type": "integer", "minimum": 500, "maximum": 500000, "default": 50000},
+                },
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -185,6 +241,23 @@ class QQMCPServer:
             data = store.get_group_members(
                 str(args["chat"]),
                 limit=int(args.get("limit", 100)),
+            )
+        elif name == "qq_query_messages":
+            data = store.query_messages(
+                chats=args.get("chats"),
+                senders=args.get("senders"),
+                time_ranges=args.get("time_ranges"),
+                period=str(args.get("period", "")),
+                start_time=str(args.get("start_time", "")),
+                end_time=str(args.get("end_time", "")),
+                query=str(args.get("query", "")),
+                chat_scope=str(args.get("chat_scope", "all")),
+                include_mentions_replies=bool(args.get("include_mentions_replies", False)),
+                include_left_groups=bool(args.get("include_left_groups", False)),
+                limit=int(args.get("limit", 50)),
+                offset=int(args.get("offset", 0)),
+                order=str(args.get("order", "desc")),
+                scan_budget=int(args.get("scan_budget", 50000)),
             )
         else:
             raise ValueError(f"Unknown tool: {name}")

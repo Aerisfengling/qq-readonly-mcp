@@ -6,6 +6,7 @@ dist/
 build/
 *.egg-info/
 *.db
+*.sqlite*
 *.json
 !pyproject.toml
 !mcp_config.json
