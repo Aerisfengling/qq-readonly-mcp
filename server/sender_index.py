@@ -16,7 +16,7 @@ from typing import Any, Callable
 SCHEMA_VERSION = "2"
 _BATCH_SIZE = 2000
 _CHUNK_ROWS = 50_000
-_MAX_CORRUPT_RETRIES = 3
+_MAX_CORRUPT_RETRIES = 5
 
 
 def _b2s(val: Any) -> str:
@@ -319,6 +319,7 @@ class SenderIndex:
             except Exception as exc:
                 last_exc = exc
                 if _is_corrupt_err(exc) and reopen_mconn is not None and attempt < _MAX_CORRUPT_RETRIES:
+                    time.sleep(0.15 * (attempt + 1))
                     mconn = reopen_mconn()
                     continue
                 raise
@@ -586,7 +587,7 @@ class SenderIndex:
                     DROP TABLE IF EXISTS index_meta;
                     """
                 )
-            self._init_schema(conn, create_msg_indexes=not rebuild)
+            self._init_schema(conn, create_msg_indexes=False)
             conn.execute(
                 "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('schema_version', ?)",
                 (SCHEMA_VERSION,),
@@ -596,11 +597,13 @@ class SenderIndex:
             conn.commit()
 
             has_any_rows = conn.execute("SELECT 1 FROM msg_meta LIMIT 1").fetchone() is not None
-            bulk_mode = rebuild or not has_any_rows
+            bulk_mode = rebuild or not has_any_rows or (existing_meta.get("ready") != "1")
             if bulk_mode:
                 self._drop_msg_indexes(conn)
                 conn.execute("PRAGMA cache_size=-131072")
                 conn.execute("PRAGMA synchronous=OFF")
+            else:
+                self._create_msg_indexes(conn)
 
             chat_cache, sender_cache, seen_aliases = self._load_caches(conn)
             added_group_rows = 0
