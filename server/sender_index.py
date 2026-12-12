@@ -485,6 +485,8 @@ class SenderIndex:
             except Exception as exc:
                 if not _is_corrupt_err(exc):
                     raise
+                if reopen_mconn is not None:
+                    mconn = reopen_mconn()
                 rows, salvage_max_seq, raw_count, s_skipped, mconn = self._salvage_group_chunk(
                     mconn, key_param, cursor_seq, reopen_mconn
                 )
@@ -618,6 +620,8 @@ class SenderIndex:
             except Exception as exc:
                 if not _is_corrupt_err(exc):
                     raise
+                if reopen_mconn is not None:
+                    mconn = reopen_mconn()
                 rows, salvage_max_ts, raw_count, s_skipped, mconn = self._salvage_c2c_chunk(
                     mconn, c2c_key, cursor_ts, reopen_mconn
                 )
