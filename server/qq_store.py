@@ -1276,11 +1276,38 @@ class QQReadonlyStore:
         progress_cb: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Build or incrementally update the local metadata-only sidecar sender index."""
-        vfs, mconn, pconn, gconn, _keys = self._open_dbs()
+        import apsw
+
+        vfs, mconn, pconn, gconn, keys = self._open_dbs()
+        holder: list[Any] = [vfs, mconn]
         try:
             by_uid, by_uin = self._load_profile_maps(pconn)
             _uid_to_sid, _uin_to_sid, sid_to_peer = self._load_c2c_session_map(mconn)
             group_codes = self._list_all_group_codes(mconn, gconn, include_left=True)
+            for c in (pconn, gconn):
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+            pconn = None
+            gconn = None
+
+            msg_key_hex = keys["nt_msg.db"]["enc_key"]
+            msg_norm = os.path.normcase(os.path.abspath(str(self.db_dir / "nt_msg.db")))
+            msg_uri = (self.db_dir / "nt_msg.db").resolve().as_uri() + "?immutable=1"
+            flags = apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI
+
+            def _reopen_mconn() -> Any:
+                self._close_dbs(holder[0], holder[1])
+                self._vfs_seq += 1
+                v_name = f"{DEFAULT_VFS_NAME}_{os.getpid()}_{self._vfs_seq}"
+                new_vfs = register_qqnt_vfs({msg_norm: bytes.fromhex(msg_key_hex)}, vfs_name=v_name)
+                new_mconn = apsw.Connection(msg_uri, flags=flags, vfs=v_name)
+                holder[0] = new_vfs
+                holder[1] = new_mconn
+                return new_mconn
+
             return self._sender_index().build_or_update(
                 mconn,
                 by_uid=by_uid,
@@ -1289,9 +1316,10 @@ class QQReadonlyStore:
                 group_codes=group_codes,
                 rebuild=rebuild,
                 progress_cb=progress_cb,
+                reopen_mconn=_reopen_mconn,
             )
         finally:
-            self._close_dbs(vfs, mconn, pconn, gconn)
+            self._close_dbs(holder[0], holder[1], pconn, gconn)
 
     def _resolve_chat_list(
         self,

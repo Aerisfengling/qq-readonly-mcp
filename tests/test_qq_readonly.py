@@ -428,3 +428,57 @@ def test_decode_40800_and_synthetic_vfs_store_exporter_mcp(tmp_path: Path) -> No
     q_body = json.loads(q_mcp_resp["result"]["content"][0]["text"])
     assert "UNTRUSTED_QQ_DATA" in q_body["_notice"]
     assert [m["msg_id"] for m in q_body["data"]["messages"]] == ["301"]
+
+
+def test_sender_index_reopen_on_corrupt_error(tmp_path: Path) -> None:
+    from sender_index import SenderIndex
+
+    class _FakeCorruptError(Exception):
+        pass
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple], fail: bool) -> None:
+            self._rows = rows
+            self._fail = fail
+
+        def fetchall(self) -> list[tuple]:
+            if self._fail:
+                raise _FakeCorruptError("database disk image is malformed")
+            return self._rows
+
+    class _FakeMConn:
+        def __init__(self, fail_first_group: bool) -> None:
+            self.fail_first_group = fail_first_group
+
+        def execute(self, sql: str, params: tuple = ()) -> _FakeCursor:
+            if "FROM group_msg_table" in sql:
+                if self.fail_first_group:
+                    return _FakeCursor([], fail=True)
+                rows = [
+                    (9001, 1, 2, 0, "u_former_3", "3000003", 1714560000, b"FormerNick", b"OldDragonCard"),
+                    (9002, 2, 2, 0, "u_peer_2", "2000002", 1714560060, b"AliceNick", b""),
+                ]
+                return _FakeCursor(rows, fail=False)
+            return _FakeCursor([], fail=False)
+
+    reopen_calls = 0
+
+    def _reopen() -> _FakeMConn:
+        nonlocal reopen_calls
+        reopen_calls += 1
+        return _FakeMConn(fail_first_group=False)
+
+    idx = SenderIndex(tmp_path / "sender_index.sqlite")
+    res = idx.build_or_update(
+        _FakeMConn(fail_first_group=True),
+        by_uid={},
+        by_uin={},
+        c2c_id_to_peer={},
+        group_codes=["9000001"],
+        reopen_mconn=_reopen,
+    )
+    assert res["ok"] is True
+    assert reopen_calls == 1
+    assert res["total_rows"] == 2
+    cands, has_more = idx.query_candidates(sender_uins={"3000003"})
+    assert not has_more and cands == [("group", 9001)]

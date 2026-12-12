@@ -393,6 +393,7 @@ def register_qqnt_vfs(key_by_norm_path: dict[str, bytes], vfs_name: str = DEFAUL
             self._page_cache: collections.OrderedDict[int, bytes] = collections.OrderedDict()
             self._max_cached = 4096
             self._wal_map: dict[int, int] = {}
+            self._wal_pages: dict[int, bytes] = {}
             self._wal_fp = None
             if self._is_encrypted:
                 self._db_fp = open(fn, "rb")
@@ -400,10 +401,21 @@ def register_qqnt_vfs(key_by_norm_path: dict[str, bytes], vfs_name: str = DEFAUL
                 wal_path = Path(fn + "-wal")
                 _cnt, self._wal_map = _build_wal_index(wal_path)
                 if self._wal_map:
-                    self._wal_fp = open(wal_path, "rb")
                     max_wal_pg = max(self._wal_map)
                     if max_wal_pg * PAGE_SZ > self._raw_size:
                         self._raw_size = max_wal_pg * PAGE_SZ
+                    if len(self._wal_map) <= 16384:
+                        try:
+                            with open(wal_path, "rb") as wfp:
+                                for pgno, wal_off in self._wal_map.items():
+                                    wfp.seek(wal_off)
+                                    raw_pg = wfp.read(PAGE_SZ)
+                                    if len(raw_pg) == PAGE_SZ:
+                                        self._wal_pages[pgno] = raw_pg
+                        except OSError:
+                            self._wal_pages.clear()
+                    else:
+                        self._wal_fp = open(wal_path, "rb")
             else:
                 self._db_fp = None
                 self._raw_size = 0
@@ -419,8 +431,8 @@ def register_qqnt_vfs(key_by_norm_path: dict[str, bytes], vfs_name: str = DEFAUL
             if cached is not None:
                 self._page_cache.move_to_end(pgno)
                 return cached
-            raw_page = b""
-            if pgno in self._wal_map and self._wal_fp is not None:
+            raw_page = self._wal_pages.get(pgno, b"")
+            if len(raw_page) < PAGE_SZ and pgno in self._wal_map and self._wal_fp is not None:
                 self._wal_fp.seek(self._wal_map[pgno])
                 raw_page = self._wal_fp.read(PAGE_SZ)
             if len(raw_page) < PAGE_SZ and self._db_fp is not None:
@@ -483,6 +495,7 @@ def register_qqnt_vfs(key_by_norm_path: dict[str, bytes], vfs_name: str = DEFAUL
                 if self._wal_fp is not None:
                     self._wal_fp.close()
                     self._wal_fp = None
+                self._wal_pages.clear()
                 self._page_cache.clear()
             else:
                 super().xClose()
