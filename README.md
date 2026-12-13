@@ -11,6 +11,15 @@ Local-first, **strictly read-only** Windows QQNT (`9.9.x`) runtime data reader, 
 
 ## Install
 
+Run directly without manual cloning via [`uvx`](https://docs.astral.sh/uv/guides/tools/):
+
+```powershell
+uvx --from git+https://github.com/Neko-Yukari/qq-readonly-mcp.git qq-readonly-mcp
+uvx --from git+https://github.com/Neko-Yukari/qq-readonly-mcp.git qq-readonly-cli status
+```
+
+Or install into a local virtual environment (exposes `qq-readonly-mcp` and `qq-readonly-cli`):
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .[dev]
@@ -53,7 +62,27 @@ Supported export formats:
 
 ## MCP Client Configuration
 
-See [`mcp_config.json`](mcp_config.json) for a template client entry:
+Zero-clone configuration using `uvx`:
+
+```json
+{
+  "mcpServers": {
+    "qq-readonly": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/Neko-Yukari/qq-readonly-mcp.git",
+        "qq-readonly-mcp"
+      ],
+      "env": {
+        "QQNT_DB_DIR": ""
+      }
+    }
+  }
+}
+```
+
+Or using a local `.venv` checkout (see [`mcp_config.json`](mcp_config.json)):
 
 ```json
 {
