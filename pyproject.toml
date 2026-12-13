@@ -19,6 +19,10 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[project.scripts]
+qq-readonly-mcp = "server.mcp_server:main"
+qq-readonly-cli = "server.cli:main"
+
 [tool.setuptools]
 packages = ["server"]
 

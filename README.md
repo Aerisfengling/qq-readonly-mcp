@@ -5,17 +5,28 @@ Local-first, **strictly read-only** Windows QQNT (`9.9.x`) runtime data reader, 
 ## Design
 
 - **No DLL injection, no debugger attachment, no DB file copy**:
-  - Reads raw SQLCipher per-DB AES keys from the running `QQ.exe` process via `OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)` + `ReadProcessMemory` and HMAC-SHA1 verification, caching them locally under `~/.qq-readonly-mcp/all_keys.json`.
+  - Reads raw SQLCipher per-DB AES keys from the running `QQ.exe` process via a streaming two-pass `ReadProcessMemory` scan (8 MiB chunks, prioritizing writable heap pages with readable-region fallback so `QQ.exe` memory is not buffered in RAM) and HMAC-SHA1 verification.
+  - Protects cached keys under `~/.qq-readonly-mcp/all_keys.json` using Windows DPAPI (`CryptProtectData`, `CurrentUser` scope) to prevent accidental static file exposure, automatically migrating legacy plaintext key caches on first load.
   - Uses a zero-copy `apsw.VFS` (`QQNTReadonlyVFS`) that skips QQNT's 1024-byte custom header and decrypts only requested 4096-byte pages plus live `*-wal` frames in memory — enabling millisecond indexed queries even on multi-gigabyte `nt_msg.db` files.
 - **Strictly read-only**: never writes to QQ databases, never injects into `QQ.exe`, and provides zero message-sending capabilities.
 
-## Install
+## Quick Start (`uvx`, zero clone)
+
+Requires Python 3.10+ / [`uv`](https://docs.astral.sh/uv/) on Windows:
+
+```powershell
+# Run the stdio MCP server directly without cloning
+uvx --from git+https://github.com/Neko-Yukari/qq-readonly-mcp qq-readonly-mcp
+
+# Or inspect local DB unlock status / run CLI queries
+uvx --from git+https://github.com/Neko-Yukari/qq-readonly-mcp qq-readonly-cli status
+```
+
+## Local Development Install
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .[dev]
-# or directly:
-.\.venv\Scripts\python.exe -m pip install apsw pycryptodome pytest
 ```
 
 ## MCP Server (`server/mcp_server.py`)
@@ -53,14 +64,18 @@ Supported export formats:
 
 ## MCP Client Configuration
 
-See [`mcp_config.json`](mcp_config.json) for a template client entry:
+See [`mcp_config.json`](mcp_config.json) for a template client entry using `uvx`:
 
 ```json
 {
   "mcpServers": {
     "qq-readonly": {
-      "command": "<path-to-repo>/.venv/Scripts/python.exe",
-      "args": ["<path-to-repo>/server/mcp_server.py"],
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/Neko-Yukari/qq-readonly-mcp",
+        "qq-readonly-mcp"
+      ],
       "env": {
         "QQNT_DB_DIR": ""
       }
@@ -69,12 +84,14 @@ See [`mcp_config.json`](mcp_config.json) for a template client entry:
 }
 ```
 
+Or point to a local `.venv` checkout directly (`"command": "<path-to-repo>/.venv/Scripts/python.exe"`, `"args": ["<path-to-repo>/server/mcp_server.py"]`).
+
 If `QQNT_DB_DIR` is omitted or empty, the server auto-discovers the active `<uin>/nt_qq/nt_db` directory via QQNT's `UserDataInfo.ini`.
 
 ## Requirements & Limitations
 
 - Targets **Windows QQNT `9.9.x`** local SQLite/SQLCipher databases.
-- `QQ.exe` must be running at least once under the same user session so keys can be read via non-elevated `ReadProcessMemory` and cached into `~/.qq-readonly-mcp/all_keys.json`.
+- `QQ.exe` must be running at least once under the same user session so keys can be extracted via non-elevated `ReadProcessMemory` and cached into `~/.qq-readonly-mcp/all_keys.json` (DPAPI-encrypted per Windows user account).
 - Keyword search scans native indexed tables (`recent_contact_v3_table`, `c2c_msg_table`, `group_msg_table_idx40027_40003`) rather than QQNT's FTS5 tables, because those FTS5 tables rely on QQNT's proprietary `pinyin_letter` tokenizer.
 
 ## Disclaimer

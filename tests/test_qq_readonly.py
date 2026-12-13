@@ -18,12 +18,17 @@ _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "server"))
 
 from crypto_vfs import (  # noqa: E402
+    DPAPI_CACHE_FORMAT,
     HEADER_OFFSET,
     PAGE_SZ,
     RESERVE_SZ,
     SALT_SZ,
     WAL_FRAME_HEADER_SZ,
     WAL_HEADER_SZ,
+    _scan_process_for_keys,
+    dpapi_protect,
+    dpapi_unprotect,
+    load_keys_cache,
     verify_qqnt_enc_key,
 )
 from mcp_server import QQMCPServer  # noqa: E402
@@ -532,3 +537,112 @@ def test_sender_index_salvages_around_persistent_corrupt_row(tmp_path: Path) -> 
     assert res["total_rows"] == 2
     cands_all, _ = idx.query_candidates(group_ids={"9000001"}, order="asc")
     assert cands_all == [("group", 9101), ("group", 9103)]
+
+
+def test_dpapi_key_cache_roundtrip_and_auto_migration(tmp_path: Path) -> None:
+    nt_db, state_dir = _create_synthetic_qqnt_env(tmp_path)
+    raw_hex_key = bytes(range(1, 33)).hex()
+    cache_path = state_dir / "all_keys.json"
+    assert raw_hex_key in cache_path.read_text(encoding="utf-8")
+
+    if os.name == "nt":
+        sample = b'{"test_db":{"enc_key":"deadbeef"}}'
+        enc = dpapi_protect(sample)
+        assert enc != sample
+        assert dpapi_unprotect(enc) == sample
+
+    store = QQReadonlyStore(data_dir=state_dir, db_dir=str(nt_db))
+    st = store.status()
+    assert st["ok"] is True
+    if os.name == "nt":
+        assert st["key_cache_encrypted"] is True
+        disk_text = cache_path.read_text(encoding="utf-8")
+        assert raw_hex_key not in disk_text
+        envelope = json.loads(disk_text)
+        assert envelope["format"] == DPAPI_CACHE_FORMAT
+        assert isinstance(envelope["protected_b64"], str) and len(envelope["protected_b64"]) > 16
+
+        store2 = QQReadonlyStore(data_dir=state_dir, db_dir=str(nt_db))
+        msgs = store2.get_messages("TestDevGroup", limit=2)
+        assert msgs["returned"] == 2
+
+    bad_path = tmp_path / "corrupt_dpapi.json"
+    bad_path.write_text(
+        json.dumps({"format": DPAPI_CACHE_FORMAT, "protected_b64": "bm90LXZhbGlkLWRwYXBp"}),
+        encoding="utf-8",
+    )
+    loaded_bad, was_plain = load_keys_cache(bad_path)
+    assert loaded_bad == {} and was_plain is False
+
+
+def test_streaming_two_pass_key_scanner_across_chunk_boundaries() -> None:
+    base1 = 0x10000000
+    base2 = 0x20000000
+    salt_a = bytes(range(10, 26))
+    salt_b = bytes(range(40, 56))
+    key_a = bytes(range(100, 132))
+    key_b = bytes(range(150, 182))
+
+    buf1 = bytearray(b"\x00" * 320)
+    buf1[120:136] = salt_a  # Straddles chunk boundary at 128
+    buf1[250:266] = salt_b
+
+    decoy_ptr_addr = base2 + 104  # Inside [96..128) overlap of chunk 0 and chunk 1
+    real_ptr_a_addr = base2 + 124  # Straddles chunk boundary at 128
+    real_ptr_b_addr = base2 + 240
+
+    buf2 = bytearray(b"\x00" * 320)
+    struct.pack_into("<Q", buf2, 104, base1 + 120)
+    struct.pack_into("<Q", buf2, 124, base1 + 120)
+    struct.pack_into("<Q", buf2, 240, base1 + 250)
+
+    mem_regions = {base1: bytes(buf1), base2: bytes(buf2)}
+    read_sizes: list[int] = []
+
+    def _fake_read_mem(_h: int, addr: int, sz: int) -> bytes | None:
+        read_sizes.append(sz)
+        for rbase, rbuf in mem_regions.items():
+            if rbase <= addr < rbase + len(rbuf):
+                off = addr - rbase
+                return rbuf[off : off + sz]
+        return None
+
+    probe_counts: dict[tuple[str, int], int] = {}
+
+    def _fake_probe(_h: int, ctx_addr: int, p1: bytes) -> bytes | None:
+        tag = p1.decode("ascii")
+        probe_counts[(tag, ctx_addr)] = probe_counts.get((tag, ctx_addr), 0) + 1
+        if tag == "a" and ctx_addr == real_ptr_a_addr:
+            return key_a
+        if tag == "b" and ctx_addr == real_ptr_b_addr:
+            return key_b
+        return None
+
+    remaining = {
+        "db_a.db": (salt_a.hex(), b"a"),
+        "db_b.db": (salt_b.hex(), b"b"),
+    }
+    res = _scan_process_for_keys(
+        1,
+        remaining,
+        [(base1, len(buf1)), (base2, len(buf2))],
+        chunk_size=128,
+        overlap=32,
+        read_mem_fn=_fake_read_mem,
+        probe_fn=_fake_probe,
+    )
+    assert res["db_a.db"]["enc_key"] == key_a.hex()
+    assert res["db_b.db"]["enc_key"] == key_b.hex()
+    assert max(read_sizes) <= 128
+    assert probe_counts[("a", decoy_ptr_addr)] == 1
+
+
+def test_package_entry_imports() -> None:
+    import importlib
+
+    if str(_ROOT) not in sys.path:
+        sys.path.insert(0, str(_ROOT))
+    mcp_mod = importlib.import_module("server.mcp_server")
+    cli_mod = importlib.import_module("server.cli")
+    assert callable(mcp_mod.main)
+    assert callable(cli_mod.main)

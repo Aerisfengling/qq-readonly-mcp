@@ -8,11 +8,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-_SERVER_DIR = Path(__file__).resolve().parent
-if str(_SERVER_DIR) not in sys.path:
-    sys.path.insert(0, str(_SERVER_DIR))
-
-from qq_store import QQReadonlyStore  # noqa: E402
+try:
+    from .qq_store import QQReadonlyStore
+except ImportError:
+    _SERVER_DIR = Path(__file__).resolve().parent
+    if str(_SERVER_DIR) not in sys.path:
+        sys.path.insert(0, str(_SERVER_DIR))
+    from qq_store import QQReadonlyStore  # noqa: E402
 
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 

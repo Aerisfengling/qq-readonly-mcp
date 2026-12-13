@@ -11,15 +11,28 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from crypto_vfs import (
-    DEFAULT_VFS_NAME,
-    default_state_dir,
-    discover_qqnt_db_dir,
-    extract_qqnt_keys,
-    register_qqnt_vfs,
-)
-from proto_40800 import decode_40800
-from sender_index import SenderIndex
+try:
+    from .crypto_vfs import (
+        DEFAULT_VFS_NAME,
+        default_state_dir,
+        discover_qqnt_db_dir,
+        extract_qqnt_keys,
+        is_keys_cache_dpapi_protected,
+        register_qqnt_vfs,
+    )
+    from .proto_40800 import decode_40800
+    from .sender_index import SenderIndex
+except ImportError:
+    from crypto_vfs import (  # noqa: E402
+        DEFAULT_VFS_NAME,
+        default_state_dir,
+        discover_qqnt_db_dir,
+        extract_qqnt_keys,
+        is_keys_cache_dpapi_protected,
+        register_qqnt_vfs,
+    )
+    from proto_40800 import decode_40800  # noqa: E402
+    from sender_index import SenderIndex  # noqa: E402
 
 _MSG_COLS = (
     '"40001", "40011", "40013", "40020", "40021", "40027", '
@@ -613,6 +626,7 @@ class QQReadonlyStore:
                 "ok": bool(keys),
                 "read_only": True,
                 "zero_copy": True,
+                "key_cache_encrypted": is_keys_cache_dpapi_protected(self.keys_path),
                 "databases_unlocked": sorted(keys.keys()),
                 "c2c_sessions": int(c2c_cnt),
                 "group_sessions": int(grp_cnt),
