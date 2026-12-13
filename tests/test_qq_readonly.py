@@ -646,3 +646,60 @@ def test_package_entry_imports() -> None:
     cli_mod = importlib.import_module("server.cli")
     assert callable(mcp_mod.main)
     assert callable(cli_mod.main)
+
+
+def test_console_script_entrypoints(tmp_path: Path) -> None:
+    import importlib.metadata
+    import shutil
+    import subprocess
+
+    eps = {ep.name: ep for ep in importlib.metadata.entry_points(group="console_scripts")}
+    assert "qq-readonly-mcp" in eps and eps["qq-readonly-mcp"].value == "server.mcp_server:main"
+    assert "qq-readonly-cli" in eps and eps["qq-readonly-cli"].value == "server.cli:main"
+    assert callable(eps["qq-readonly-mcp"].load())
+    assert callable(eps["qq-readonly-cli"].load())
+
+    nt_db, state_dir = _create_synthetic_qqnt_env(tmp_path)
+    scripts_dir = Path(sys.executable).resolve().parent
+
+    def _find_script(name: str) -> str:
+        for cand in (scripts_dir / f"{name}.exe", scripts_dir / name, scripts_dir / "Scripts" / f"{name}.exe"):
+            if cand.is_file():
+                return str(cand)
+        found = shutil.which(name)
+        assert found, f"Console script {name} not found in {scripts_dir} or PATH"
+        return found
+
+    cli_bin = _find_script("qq-readonly-cli")
+    cli_proc = subprocess.run(
+        [cli_bin, "--db-dir", str(nt_db), "--data-dir", str(state_dir), "status"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    cli_status = json.loads(cli_proc.stdout)
+    assert cli_status["ok"] is True
+    assert cli_status["c2c_sessions"] == 1
+    assert cli_status["group_sessions"] == 1
+
+    mcp_bin = _find_script("qq-readonly-mcp")
+    req_lines = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "qq_status", "arguments": {}}}),
+        ]
+    ) + "\n"
+    mcp_proc = subprocess.run(
+        [mcp_bin, "--db-dir", str(nt_db), "--data-dir", str(state_dir)],
+        input=req_lines,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    resp_lines = [json.loads(line) for line in mcp_proc.stdout.splitlines() if line.strip()]
+    assert len(resp_lines) == 2
+    assert resp_lines[0]["result"]["serverInfo"]["name"] == "qq-readonly"
+    mcp_status = json.loads(resp_lines[1]["result"]["content"][0]["text"])
+    assert mcp_status["data"]["ok"] is True
